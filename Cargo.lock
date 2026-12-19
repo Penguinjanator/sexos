@@ -10482,6 +10482,7 @@ name = "sex-pkg"
 version = "0.1.0"
 dependencies = [
  "ed25519-compact",
+ "sex-crypt",
  "sha2 0.10.9",
 ]
 
@@ -11067,7 +11068,9 @@ dependencies = [
  "libsys",
  "linked_list_allocator",
  "serde",
+ "sex-crypt",
  "sex-pdx",
+ "sex-pkg",
  "sex-rt",
  "spin",
 ]
