@@ -17,7 +17,18 @@ fn sign(index: &[u8]) -> Vec<u8> {
 
 #[test]
 fn state_line_round_trip_and_steps() {
-    let st = State { version: 3, candidate: 4, current: Slot::B, trial: Trial::Pending, prev: 3, once: 0, attempts: 2, epoch: 3 };
+    let st = State {
+        version: 3,
+        candidate: 4,
+        current: Slot::B,
+        trial: Trial::Pending,
+        prev: 3,
+        once: 0,
+        attempts: 2,
+        epoch: 3,
+        prev_epoch: 3,
+        candidate_epoch: 4,
+    };
     let mut menu = String::from(MENU_MARK);
     menu.push('\n');
     menu.push_str(&st.line());
@@ -44,7 +55,18 @@ fn state_line_round_trip_and_steps() {
 
 #[test]
 fn trial_that_cannot_read_the_disk_goes_back() {
-    let st = State { version: 3, candidate: 4, current: Slot::B, trial: Trial::Pending, prev: 3, once: 0, attempts: 2, epoch: 3 };
+    let st = State {
+        version: 3,
+        candidate: 4,
+        current: Slot::B,
+        trial: Trial::Pending,
+        prev: 3,
+        once: 0,
+        attempts: 2,
+        epoch: 3,
+        prev_epoch: 3,
+        candidate_epoch: 4,
+    };
     let started = st.on_start(Slot::B).unwrap();
     // Started, the desktop answers, but the data disk is in a format it cannot read.
     let gone = started.on_unreadable(Slot::B).unwrap();
@@ -106,7 +128,21 @@ fn update_tries_the_other_slot_once() {
     let menu = sys.read_menu(&mut d).unwrap();
     let text = std::str::from_utf8(&menu).unwrap();
     let st = State::parse(&menu).unwrap();
-    assert_eq!(st, State { version: 0, candidate: 5, current: Slot::B, trial: Trial::Pending, prev: 2, once: 0, attempts: DEFAULT_EARLY_ATTEMPTS, epoch: 0 });
+    assert_eq!(
+        st,
+        State {
+            version: 0,
+            candidate: 5,
+            current: Slot::B,
+            trial: Trial::Pending,
+            prev: 2,
+            once: 0,
+            attempts: DEFAULT_EARLY_ATTEMPTS,
+            epoch: 0,
+            prev_epoch: 0,
+            candidate_epoch: 5,
+        }
+    );
     let a_text = std::str::from_utf8(&p.slot_a_guid.text()).unwrap().to_string();
     let b_text = std::str::from_utf8(&p.slot_b_guid.text()).unwrap().to_string();
     assert!(text.contains(&format!(":SexOS\n    PROTOCOL=limine\n    KERNEL_PATH=guid://{b_text}/sexos-kernel")), "{text}");
@@ -244,7 +280,18 @@ fn boot_once_starts_an_entry_one_time() {
     assert_eq!(entry_number(menu, "SexOS"), Some(1));
     assert_eq!(entry_number(menu, "sub"), None);
     assert_eq!(entry_number(menu, "nothing"), None);
-    let st = State { version: 6, candidate: 6, current: Slot::A, trial: Trial::None, prev: 9, once: 0, attempts: 0, epoch: 6 };
+    let st = State {
+        version: 6,
+        candidate: 6,
+        current: Slot::A,
+        trial: Trial::None,
+        prev: 9,
+        once: 0,
+        attempts: 0,
+        epoch: 6,
+        prev_epoch: 0,
+        candidate_epoch: 6,
+    };
     let once = st.boot_once(3).unwrap();
     assert_eq!(once.default_entry(), 3);
     assert!(once.line().ends_with(" once=3\n"));
@@ -343,6 +390,208 @@ fn root_delegated_hybrid_ota_and_sha384_blake3_enforced() {
         &root.verifying_key().to_bytes(),
     )
     .is_err());
+}
+
+fn pure_image_with_reads(reads_mark: Option<&str>, kernel_tag: &[u8]) -> Vec<u8> {
+    let mut img = MemDev(vec![0u8; 40 << 20]);
+    fat::format_fat32(&mut img, b"SEXOS      ").unwrap();
+    let f = Fat::open(&mut img).unwrap();
+    f.mkdir_p(&mut img, "/EFI/BOOT").unwrap();
+    f.mkdir_p(&mut img, "/SERVERS").unwrap();
+    let cfg = b"TIMEOUT=3\nSERIAL=yes\n\n:SexOS\n    PROTOCOL=limine\n    KERNEL_PATH=boot:///KERNEL\n    MODULE_PATH=boot:///SERVERS/SEXFILES\n";
+    let efi: Vec<u8> = (0..16_384u32).map(|i| (i * 11 % 251) as u8).collect();
+    f.write_file(&mut img, "/LIMINE.CFG", cfg).unwrap();
+    f.write_file(&mut img, "/EFI/BOOT/BOOTX64.EFI", &efi).unwrap();
+    f.write_file(&mut img, "/KERNEL", kernel_tag).unwrap();
+    if let Some(mark) = reads_mark {
+        f.write_file(&mut img, "/SERVERS/SEXFILES", mark.as_bytes()).unwrap();
+    } else {
+        f.write_file(&mut img, "/SERVERS/SEXFILES", b"sexfiles-v1-no-mark").unwrap();
+    }
+    img.0
+}
+
+fn index_with_epoch(img: &[u8], version: u64, epoch: u64) -> Vec<u8> {
+    let sha: [u8; 32] = Sha256::digest(img).into();
+    let hex: String = sha.iter().map(|b| format!("{b:02x}")).collect();
+    format!("# SexOS release\nversion={version}\nepoch={epoch}\nimage=https://example.invalid/boot.img\nsha256={hex}\nbytes={}\n", img.len()).into_bytes()
+}
+
+fn write_sexfs_superblock(dev: &mut MemDev<Vec<u8>>, store_first: u64, version: u32) {
+    let sb_off = (store_first + 131072) as usize * SECTOR;
+    let mut sb = [0u8; 64];
+    sb[0..8].copy_from_slice(&0x3142_5346_5845_53u64.to_le_bytes());
+    sb[8..16].copy_from_slice(&(version as u64).to_le_bytes());
+    sb[16..24].copy_from_slice(&7u64.to_le_bytes());
+    let mut h = 0xcbf2_9ce4_8422_2325u64 ^ 56u64;
+    for c in sb[..56].chunks_exact(8) {
+        h = (h ^ u64::from_le_bytes(c.try_into().unwrap()))
+            .wrapping_mul(0x0000_0100_0000_01B3)
+            .rotate_left(29);
+    }
+    let sum = h ^ (h >> 31);
+    sb[56..64].copy_from_slice(&sum.to_le_bytes());
+    dev.0[sb_off..sb_off + 64].copy_from_slice(&sb);
+}
+
+#[test]
+fn update_rollback_reverts_confirmed_update_and_enforces_epoch_slot_and_sexfs_checks() {
+    let img_v1 = pure_image_with_reads(Some("binary\nsexos.sexfs.reads=2\n"), b"kernel-v1");
+    let img_v2 = pure_image_with_reads(Some("binary\nsexos.sexfs.reads=2\n"), b"kernel-v2");
+    let img_v3 = pure_image_with_reads(Some("binary\nsexos.sexfs.reads=2\n"), b"kernel-v3");
+
+    let mut d = MemDev(vec![0u8; 2 << 30]);
+    let mut p = install::plan(&mut d, Mode::WholeDisk, &seeds(9)).unwrap();
+    install::apply(&mut d, &mut p, &mut MemDev(img_v1.clone()), &mut |_| {}).unwrap();
+    write_sexfs_superblock(&mut d, p.store.first, 2);
+
+    let sys = System::find(&mut d).unwrap();
+    // 1. Fresh install has prev=0: rollback is rejected without touching menu.
+    let before_fresh = sys.read_menu(&mut d).unwrap();
+    assert_eq!(rollback(&mut d, &sys, Some(2)).unwrap_err(), Error::NotFound);
+    assert_eq!(sys.read_menu(&mut d).unwrap(), before_fresh);
+
+    // Seed Slot A at version=1, epoch=5, then apply same-epoch update v2 (version=2, epoch=5) to Slot B and confirm it (Trial::None).
+    let st_a_e5 = State {
+        version: 1,
+        candidate: 1,
+        current: Slot::A,
+        trial: Trial::None,
+        prev: 0,
+        once: 0,
+        attempts: 0,
+        epoch: 5,
+        prev_epoch: 0,
+        candidate_epoch: 5,
+    };
+    sys.write_menu(&mut d, &restate(&before_fresh, &st_a_e5).unwrap()).unwrap();
+
+    let idx2 = index_with_epoch(&img_v2, 2, 5);
+    let index2 = verify_index(&idx2, &sign(&idx2), &key().pk).unwrap();
+    assert_eq!(apply(&mut d, &sys, p.slot_a_guid, &index2, &mut MemDev(img_v2), &mut |_| {}).unwrap(), Slot::B);
+    let m = sys.read_menu(&mut d).unwrap();
+    let started = State::parse(&m).unwrap().on_start(Slot::B).unwrap();
+    let confirmed = started.on_healthy(Slot::B).unwrap();
+    assert_eq!(confirmed.trial, Trial::None);
+    assert_eq!(confirmed.effective_epoch(), 5);
+    assert_eq!(confirmed.prev_epoch, 5);
+    assert_eq!(confirmed.default_entry(), 1);
+    sys.write_menu(&mut d, &restate(&m, &confirmed).unwrap()).unwrap();
+
+    // 2. Valid manual rollback at same security epoch reverts confirmed Trial::None back to Slot A (prev=2).
+    assert_eq!(rollback(&mut d, &sys, None).unwrap(), Slot::A);
+    let after = sys.read_menu(&mut d).unwrap();
+    let after_st = State::parse(&after).unwrap();
+    assert_eq!(after_st.current, Slot::B);
+    assert_eq!(after_st.trial, Trial::Failed);
+    assert_eq!(after_st.prev, 2);
+    assert_eq!(after_st.default_entry(), 2);
+    assert!(core::str::from_utf8(&after).unwrap().contains("DEFAULT_ENTRY=2\n"));
+    // Booting the rolled-back Slot A keeps DEFAULT_ENTRY=2.
+    assert_eq!(after_st.on_start(Slot::A), None);
+    assert_eq!(after_st.on_healthy(Slot::A), None);
+
+    // 3. Missing/corrupt prev slot is rejected without modifying LIMINE.CFG.
+    let saved_slot_a = d.0[sys.a.0.first as usize * SECTOR..sys.a.0.first as usize * SECTOR + 4096].to_vec();
+    d.0[sys.a.0.first as usize * SECTOR..sys.a.0.first as usize * SECTOR + 4096].fill(0x7E);
+    sys.write_menu(&mut d, &restate(&after, &confirmed).unwrap()).unwrap();
+    let before_corrupt = sys.read_menu(&mut d).unwrap();
+    assert_eq!(rollback(&mut d, &sys, Some(2)).unwrap_err(), Error::Corrupt);
+    assert_eq!(sys.read_menu(&mut d).unwrap(), before_corrupt);
+    d.0[sys.a.0.first as usize * SECTOR..sys.a.0.first as usize * SECTOR + 4096].copy_from_slice(&saved_slot_a);
+
+    // 4. Incompatible sexfs mark (prev slot reads format 1, /store is format 2) is rejected.
+    let img_v1_old = pure_image_with_reads(None, b"kernel-v1-old");
+    {
+        let mut slot_a_win = Window::new(&mut d, sys.a.0.first, sys.a.0.sectors).unwrap();
+        let mut src = MemDev(img_v1_old);
+        let mut buf = vec![0u8; 64 * SECTOR];
+        let mut done = 0u64;
+        while done < src.sectors() {
+            let n = (src.sectors() - done).min(64) as usize;
+            src.read(done, &mut buf[..n * SECTOR]).unwrap();
+            slot_a_win.write(done, &buf[..n * SECTOR]).unwrap();
+            done += n as u64;
+        }
+    }
+    let before_incompat = sys.read_menu(&mut d).unwrap();
+    assert_eq!(slot_sexfs_reads(&mut d, sys.a.0).unwrap(), 1);
+    assert_eq!(rollback(&mut d, &sys, None).unwrap_err(), Error::Unsupported);
+    assert_eq!(sys.read_menu(&mut d).unwrap(), before_incompat);
+    // Restore Slot A image with reads=2 for the anti-rollback test below.
+    d.0[sys.a.0.first as usize * SECTOR..sys.a.0.first as usize * SECTOR + img_v1.len()].copy_from_slice(&img_v1);
+
+    // 5. Anti-rollback epoch floor: update Slot B -> Slot A with security_epoch=10.
+    let idx3 = index_with_epoch(&img_v3, 3, 10);
+    let index3 = verify_index(&idx3, &sign(&idx3), &key().pk).unwrap();
+    assert_eq!(apply(&mut d, &sys, p.slot_b_guid, &index3, &mut MemDev(img_v3), &mut |_| {}).unwrap(), Slot::A);
+    let pending_m = sys.read_menu(&mut d).unwrap();
+    let pending_st = State::parse(&pending_m).unwrap();
+    // Before confirmation, floor is still 5 and prev_epoch is 5, so trial rollback is still permitted.
+    assert_eq!(pending_st.effective_epoch(), 5);
+    assert_eq!(pending_st.candidate_epoch, 10);
+    assert_eq!(pending_st.prev_epoch, 5);
+    assert!(pending_st.rollback().is_ok());
+
+    // Once Slot A is confirmed healthy, epoch latches to 10 while prev (Slot B) stays at epoch 5.
+    let started3 = pending_st.on_start(Slot::A).unwrap();
+    let confirmed3 = started3.on_healthy(Slot::A).unwrap();
+    assert_eq!(confirmed3.effective_epoch(), 10);
+    assert_eq!(confirmed3.prev_epoch, 5);
+    sys.write_menu(&mut d, &restate(&pending_m, &confirmed3).unwrap()).unwrap();
+    let before_anti = sys.read_menu(&mut d).unwrap();
+    assert_eq!(rollback(&mut d, &sys, None).unwrap_err(), Error::Older);
+    assert_eq!(sys.read_menu(&mut d).unwrap(), before_anti);
+}
+
+#[test]
+fn rollback_of_a_version_raised_update_returns_to_prev_and_keeps_anti_rollback() {
+    let img_v1 = pure_image_with_reads(Some("binary\nsexos.sexfs.reads=2\n"), b"kernel-v1");
+    let img_v2 = pure_image_with_reads(Some("binary\nsexos.sexfs.reads=2\n"), b"kernel-v2");
+
+    let mut d = MemDev(vec![0u8; 2 << 30]);
+    let mut p = install::plan(&mut d, Mode::WholeDisk, &seeds(9)).unwrap();
+    install::apply(&mut d, &mut p, &mut MemDev(img_v1.clone()), &mut |_| {}).unwrap();
+    write_sexfs_superblock(&mut d, p.store.first, 2);
+    let sys = System::find(&mut d).unwrap();
+    // Seed the healthy v1 metadata as this PR writes it: epoch tracks the version.
+    let menu = sys.read_menu(&mut d).unwrap();
+    let st_a = State { version: 1, candidate: 1, current: Slot::A, trial: Trial::None, prev: 0, once: 0, attempts: 0, epoch: 1, prev_epoch: 0, candidate_epoch: 1 };
+    sys.write_menu(&mut d, &restate(&menu, &st_a).unwrap()).unwrap();
+
+    // A normal release index has no explicit `epoch=`, so its effective epoch is its
+    // version: v1 (epoch 1) -> v2 (epoch 2). The old `prev_epoch < effective_epoch()`
+    // check refused this rollback even though v1 was the previous healthy slot.
+    let idx_bytes = index_for(&img_v2, 2);
+    let index = verify_index(&idx_bytes, &sign(&idx_bytes), &key().pk).unwrap();
+    assert_eq!((index.version, index.effective_epoch()), (2, 2));
+    assert_eq!(apply(&mut d, &sys, p.slot_a_guid, &index, &mut MemDev(img_v2.clone()), &mut |_| {}).unwrap(), Slot::B);
+    let m = sys.read_menu(&mut d).unwrap();
+    let started = State::parse(&m).unwrap().on_start(Slot::B).unwrap();
+    let confirmed = started.on_healthy(Slot::B).unwrap();
+    assert_eq!((confirmed.trial, confirmed.version, confirmed.effective_epoch(), confirmed.prev_epoch), (Trial::None, 2, 2, 1));
+    sys.write_menu(&mut d, &restate(&m, &confirmed).unwrap()).unwrap();
+
+    // Rollback to the previous healthy slot is allowed even though version/epoch rose.
+    assert_eq!(rollback(&mut d, &sys, None).unwrap(), Slot::A);
+    let after = State::parse(&sys.read_menu(&mut d).unwrap()).unwrap();
+    assert_eq!((after.trial, after.current, after.prev), (Trial::Failed, Slot::B, 2));
+    assert_eq!(after.default_entry(), 2);
+    // The high-water version/epoch stay put, so arbitrary older images are still refused.
+    assert_eq!(after.effective_epoch(), 2);
+    let before = sys.read_menu(&mut d).unwrap();
+    let v1_bytes = index_for(&img_v1, 1);
+    let v1 = verify_index(&v1_bytes, &sign(&v1_bytes), &key().pk).unwrap();
+    assert_eq!(apply(&mut d, &sys, p.slot_a_guid, &v1, &mut MemDev(img_v1.clone()), &mut |_| {}).unwrap_err(), Error::Older);
+    // A newer version with a lower security epoch is refused too.
+    let lower_bytes = index_with_epoch(&img_v1, 3, 1);
+    let lower = verify_index(&lower_bytes, &sign(&lower_bytes), &key().pk).unwrap();
+    assert_eq!(apply(&mut d, &sys, p.slot_a_guid, &lower, &mut MemDev(img_v1), &mut |_| {}).unwrap_err(), Error::Older);
+    assert_eq!(sys.read_menu(&mut d).unwrap(), before);
+    // An explicit security-epoch bump (5 -> 10) is not a version-tracked rise: still refused.
+    let bumped = State { version: 3, candidate: 3, epoch: 10, prev_epoch: 5, ..after };
+    assert_eq!(bumped.rollback().unwrap_err(), Error::Older);
+    assert!(!bumped.rollback_epoch_allows());
 }
 
 #[test]
@@ -583,7 +832,7 @@ fn delta_plan_staging_base_mismatch_fallback_and_quorum_m_of_n() {
     d.0[a_off + 4096] ^= 0xFF;
     // Reset menu to healthy Slot A first so Pending doesn't short-circuit.
     let menu = sys.read_menu(&mut d).unwrap();
-    let st_healthy = State { version: 1, candidate: 1, current: Slot::A, trial: Trial::None, prev: 2, once: 0, attempts: 0, epoch: 1 };
+    let st_healthy = State { version: 1, candidate: 1, current: Slot::A, trial: Trial::None, prev: 2, once: 0, attempts: 0, epoch: 1, prev_epoch: 0, candidate_epoch: 1 };
     sys.write_menu(&mut d, &restate(&menu, &st_healthy).unwrap()).unwrap();
     assert_eq!(
         apply_delta_plan(&mut d, &sys, p.slot_a_guid, &parsed_idx, &decoded_plan, &mut |_| {}).unwrap_err(),
@@ -623,7 +872,7 @@ fn same_epoch_version_bump_succeeds_in_full_and_delta() {
 
     // Bump epoch to 5 on the running v1 state, then offer v2 with epoch=5 (equal to running epoch).
     let menu = sys.read_menu(&mut d).unwrap();
-    let st_e5 = State { version: 1, candidate: 1, current: Slot::A, trial: Trial::None, prev: 2, once: 0, attempts: 0, epoch: 5 };
+    let st_e5 = State { version: 1, candidate: 1, current: Slot::A, trial: Trial::None, prev: 2, once: 0, attempts: 0, epoch: 5, prev_epoch: 0, candidate_epoch: 5 };
     sys.write_menu(&mut d, &restate(&menu, &st_e5).unwrap()).unwrap();
 
     let hex = |b: &[u8]| -> String { b.iter().map(|x| format!("{x:02x}")).collect() };
@@ -637,7 +886,7 @@ fn same_epoch_version_bump_succeeds_in_full_and_delta() {
 
     // Promote Slot B healthy (version=2, epoch=5), then offer delta v2->v3 also at epoch=5.
     let menu_b = sys.read_menu(&mut d).unwrap();
-    let st_b = State { version: 2, candidate: 2, current: Slot::B, trial: Trial::None, prev: 2, once: 0, attempts: 0, epoch: 5 };
+    let st_b = State { version: 2, candidate: 2, current: Slot::B, trial: Trial::None, prev: 2, once: 0, attempts: 0, epoch: 5, prev_epoch: 5, candidate_epoch: 5 };
     sys.write_menu(&mut d, &restate(&menu_b, &st_b).unwrap()).unwrap();
 
     let plan = DeltaChunkPlan::from_images(&v2, &v3, 4096);
@@ -891,6 +1140,8 @@ fn legacy_slot_metadata_without_epoch_or_attempts_stays_healthy_untouched() {
         once: 0,
         attempts: 0,
         epoch: 7,
+        candidate_epoch: 8,
+        prev_epoch: 0,
     };
     let line = format!("{MENU_MARK}\n{}DEFAULT_ENTRY=3\n", active_started.line());
     let (parsed_started, is_legacy) = State::parse_with_legacy(line.as_bytes()).unwrap();
@@ -942,7 +1193,7 @@ fn legacy_slot_metadata_without_epoch_or_attempts_stays_healthy_untouched() {
 #[test]
 fn tether_missing_never_consumes_attempts_or_leaves_neither_slot_bootable() {
     // 1. Non-trial boot without Tether: 10 boots consume 0 attempts, default stays 1.
-    let healthy = State { version: 5, candidate: 5, current: Slot::A, trial: Trial::None, prev: 2, once: 0, attempts: 0, epoch: 5 };
+    let healthy = State { version: 5, candidate: 5, current: Slot::A, trial: Trial::None, prev: 2, once: 0, attempts: 0, epoch: 5, candidate_epoch: 0, prev_epoch: 0 };
     for _ in 0..10 {
         assert_eq!(healthy.on_early_boot(Slot::A), None);
         assert_eq!(healthy.on_start(Slot::A), None);
@@ -950,7 +1201,7 @@ fn tether_missing_never_consumes_attempts_or_leaves_neither_slot_bootable() {
     }
 
     // 2. Single-slot layout (prev == 0): missing Tether must NEVER burn attempts or fail sole slot.
-    let no_prev = State { version: 1, candidate: 2, current: Slot::A, trial: Trial::Pending, prev: 0, once: 0, attempts: 2, epoch: 1 };
+    let no_prev = State { version: 1, candidate: 2, current: Slot::A, trial: Trial::Pending, prev: 0, once: 0, attempts: 2, epoch: 1, candidate_epoch: 0, prev_epoch: 0 };
     assert_eq!(no_prev.on_early_boot(Slot::A), None);
     assert_eq!(no_prev.on_unreadable(Slot::A), None);
     assert_eq!(no_prev.default_entry(), 1);
@@ -958,7 +1209,7 @@ fn tether_missing_never_consumes_attempts_or_leaves_neither_slot_bootable() {
     // 3. A/B trial where sexfiles starts (`Trial::Started`) and Tether never starts:
     //    Next reboot boots `prev` (Slot A), marks `Trial::Failed`, and subsequent boots
     //    without Tether NEVER consume attempts and keep Slot A healthy & bootable.
-    let staged = State { version: 5, candidate: 6, current: Slot::B, trial: Trial::Pending, prev: 2, once: 0, attempts: DEFAULT_EARLY_ATTEMPTS, epoch: 5 };
+    let staged = State { version: 5, candidate: 6, current: Slot::B, trial: Trial::Pending, prev: 2, once: 0, attempts: DEFAULT_EARLY_ATTEMPTS, epoch: 5, candidate_epoch: 0, prev_epoch: 0 };
     let e1 = staged.on_early_boot(Slot::B).unwrap();
     assert_eq!((e1.attempts, e1.default_entry()), (1, 1));
     let started = e1.on_start(Slot::B).unwrap();
@@ -1221,7 +1472,7 @@ fn twenty_updates_and_rollbacks_never_strand_the_machine() {
 #[test]
 fn a_declined_update_keeps_the_running_system_and_frees_its_slot() {
     // Running A, B staged: decline from A fails the trial, Limine keeps starting A.
-    let staged = State { version: 5, candidate: 6, current: Slot::B, trial: Trial::Pending, prev: 2, once: 0, attempts: DEFAULT_EARLY_ATTEMPTS, epoch: 5 };
+    let staged = State { version: 5, candidate: 6, current: Slot::B, trial: Trial::Pending, prev: 2, once: 0, attempts: DEFAULT_EARLY_ATTEMPTS, epoch: 5, candidate_epoch: 0, prev_epoch: 0 };
     let d = staged.decline(Slot::A).unwrap();
     assert_eq!((d.trial, d.attempts, d.version, d.default_entry()), (Trial::Failed, 0, 5, 2));
     // Starting A afterwards changes nothing and burns nothing.

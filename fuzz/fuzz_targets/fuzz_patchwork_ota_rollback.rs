@@ -492,6 +492,8 @@ fn fuzz_sex_disk_update_and_boot_counter(c: &mut ByteCursor<'_>, raw: &[u8]) {
         once: 0,
         attempts: DEFAULT_EARLY_ATTEMPTS,
         epoch: init_epoch,
+        prev_epoch: init_epoch,
+        candidate_epoch: cand_ver,
     };
     let roundtrip = format!("# SexOS boot menu\n{}DEFAULT_ENTRY={}\n", st.line(), st.default_entry());
     assert_eq!(State::parse(roundtrip.as_bytes()).unwrap(), st);

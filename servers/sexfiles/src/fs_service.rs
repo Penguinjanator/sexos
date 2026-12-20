@@ -1883,7 +1883,6 @@ fn handle_request(index: usize, program: Option<usize>, caller: u32, r: w::Reque
         return match result { Ok(n) => w::reply(r.seq, w::OK, n), Err(e) => w::reply(r.seq, status(e), 0) };
     }
     if r.kind == w::UPDATE {
-        let State::Ready(fs) = state else { return w::reply(r.seq, w::UNAVAILABLE, 0) };
         let path_len = (r.path_len as usize).min(w::PATH_BYTES);
         let mut path = [0u8; w::PATH_BYTES];
         path[..path_len].copy_from_slice(&region[..path_len]);
@@ -1892,7 +1891,9 @@ fn handle_request(index: usize, program: Option<usize>, caller: u32, r: w::Reque
         let mut confined_len = 0usize;
         let run_paths: &[u8] = if let Some(b) = binding.filter(|b| is_settings(b)) {
             let raw = &path[..path_len];
-            if raw.starts_with(crate::updater::ONCE)
+            if raw == crate::updater::ROLLBACK
+                || raw.starts_with(b"rollback\0")
+                || raw.starts_with(crate::updater::ONCE)
                 || raw.starts_with(crate::updater::ESP_FIRMWARE)
                 || raw == b"confirm"
                 || raw.starts_with(crate::updater::CONFIRM)
@@ -1920,7 +1921,16 @@ fn handle_request(index: usize, program: Option<usize>, caller: u32, r: w::Reque
         } else {
             &path[..path_len]
         };
-        if writes_pending() { commit_writes(fs); }
+        let is_rollback = run_paths == crate::updater::ROLLBACK || run_paths.starts_with(b"rollback\0");
+        let is_once = run_paths.starts_with(crate::updater::ONCE);
+        let fs = match state {
+            State::Ready(fs) => {
+                if writes_pending() { commit_writes(fs); }
+                Some(fs)
+            }
+            _ if is_rollback || is_once => None,
+            _ => return w::reply(r.seq, w::UNAVAILABLE, 0),
+        };
         let result = crate::updater::run(fs, run_paths, &mut region[w::PATH_BYTES..]);
         return match result { Ok((st, n)) => w::reply(r.seq, st, n), Err(e) => w::reply(r.seq, status(e), 0) };
     }

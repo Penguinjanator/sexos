@@ -90,11 +90,26 @@ pub struct State {
     pub attempts: u8,
     /// Monotonic anti-rollback security epoch of the last healthy system (0: tracks `version`).
     pub epoch: u64,
+    /// Security epoch of the previous slot (`prev`), used to enforce anti-rollback on manual rollback.
+    pub prev_epoch: u64,
+    /// Staged candidate security epoch (0: tracks `candidate`), latched by `on_healthy` on confirmation.
+    pub candidate_epoch: u64,
 }
 
 impl State {
     pub fn fresh() -> Self {
-        Self { version: 0, candidate: 0, current: Slot::A, trial: Trial::None, prev: 0, once: 0, attempts: 0, epoch: 0 }
+        Self {
+            version: 0,
+            candidate: 0,
+            current: Slot::A,
+            trial: Trial::None,
+            prev: 0,
+            once: 0,
+            attempts: 0,
+            epoch: 0,
+            prev_epoch: 0,
+            candidate_epoch: 0,
+        }
     }
 
     pub fn effective_epoch(&self) -> u64 {
@@ -113,9 +128,28 @@ impl State {
         } else {
             String::new()
         };
+        let prev_epoch = if self.prev_epoch != 0 {
+            format!(" prev_epoch={}", self.prev_epoch)
+        } else {
+            String::new()
+        };
+        let candidate_epoch = if self.candidate_epoch != 0 && self.candidate_epoch != self.candidate {
+            format!(" candidate_epoch={}", self.candidate_epoch)
+        } else {
+            String::new()
+        };
         format!(
-            "{STATE_TAG}version={} candidate={} current={} trial={} prev={}{}{}{}\n",
-            self.version, self.candidate, self.current.letter(), self.trial.word(), self.prev, once, attempts, epoch
+            "{STATE_TAG}version={} candidate={} current={} trial={} prev={}{}{}{}{}{}\n",
+            self.version,
+            self.candidate,
+            self.current.letter(),
+            self.trial.word(),
+            self.prev,
+            once,
+            attempts,
+            epoch,
+            prev_epoch,
+            candidate_epoch
         )
     }
 
@@ -144,7 +178,7 @@ impl State {
         let text = core::str::from_utf8(menu).map_err(|_| Error::Corrupt)?;
         let line = text.lines().find_map(|l| l.strip_prefix(STATE_TAG)).ok_or(Error::NotFound)?;
         let mut st = State::fresh();
-        let (mut cur, mut tri, mut saw_attempts, mut saw_epoch) = (false, false, false, false);
+        let (mut cur, mut tri, mut saw_attempts, mut saw_epoch, mut saw_cand_epoch) = (false, false, false, false, false);
         for kv in line.split_ascii_whitespace() {
             let (k, v) = kv.split_once('=').ok_or(Error::Corrupt)?;
             let num = || v.parse::<u64>().map_err(|_| Error::Corrupt);
@@ -155,12 +189,17 @@ impl State {
                 "once" => st.once = num()? as u32,
                 "attempts" => { st.attempts = num()?.min(u8::MAX as u64) as u8; saw_attempts = true; }
                 "epoch" => { st.epoch = num()?; saw_epoch = true; }
+                "prev_epoch" => st.prev_epoch = num()?,
+                "candidate_epoch" => { st.candidate_epoch = num()?; saw_cand_epoch = true; }
                 "current" => { st.current = match v { "a" => Slot::A, "b" => Slot::B, _ => return Err(Error::Corrupt) }; cur = true; }
                 "trial" => { st.trial = match v { "none" => Trial::None, "pending" => Trial::Pending, "started" => Trial::Started, "failed" => Trial::Failed, _ => return Err(Error::Corrupt) }; tri = true; }
                 _ => {}
             }
         }
         if !cur || !tri { return Err(Error::Corrupt); }
+        if !saw_cand_epoch {
+            st.candidate_epoch = st.candidate;
+        }
         let legacy = !saw_epoch && !saw_attempts;
         if legacy {
             // A header written by a system before `epoch=`/`attempts=` (master's updater, the
@@ -247,7 +286,37 @@ impl State {
 
     /// Marks `booted` healthy when `/store` is readable and Spindle/Tether confirmation arrives.
     pub fn on_healthy(&self, booted: Slot) -> Option<State> {
-        self.on_healthy_with_epoch(booted, self.candidate)
+        self.on_healthy_with_epoch(booted, self.candidate_epoch.max(self.candidate))
+    }
+
+    /// Whether the recorded previous healthy slot may be rolled back to.
+    ///
+    /// A manual rollback is one step back to `prev` (the slot this update replaced), not an
+    /// arbitrary downgrade. A normal release raises the effective epoch with its version
+    /// (`565 -> 566`: no explicit `epoch=`, so `Index::effective_epoch()` is the version);
+    /// that version-tracked rise must not veto returning to the previous healthy slot.
+    /// The update path still checks every new index against the high-water
+    /// `effective_epoch()` (which a rollback leaves untouched) and the hybrid-OTA staging
+    /// floor stays at the highest healthy epoch, so arbitrary older images are still
+    /// refused. A deliberate security-epoch bump (`epoch` above the version chain) keeps
+    /// its floor and still refuses the rollback.
+    pub fn rollback_epoch_allows(&self) -> bool {
+        self.prev_epoch >= self.effective_epoch()
+            || self.effective_epoch() == self.version.max(self.candidate)
+    }
+
+    /// Manually reverts to the previous slot (`prev`) by setting `trial = Trial::Failed`,
+    /// clearing `once` and `attempts`, which flips `DEFAULT_ENTRY` to `prev`.
+    /// See [`State::rollback_epoch_allows`]: a version-tracked epoch rise allows the
+    /// one-slot rollback, while an explicit security-epoch bump still refuses (`Error::Older`).
+    pub fn rollback(&self) -> Result<State, Error> {
+        if self.prev == 0 {
+            return Err(Error::NotFound);
+        }
+        if !self.rollback_epoch_allows() {
+            return Err(Error::Older);
+        }
+        Ok(State { trial: Trial::Failed, once: 0, attempts: 0, ..*self })
     }
 
     /// Explicit Tether/desktop health confirmation alias for [`State::on_healthy_with_epoch`].
@@ -266,6 +335,7 @@ impl State {
             trial: Trial::None,
             attempts: 0,
             epoch: next_epoch,
+            candidate_epoch: next_epoch,
             ..*self
         })
     }
@@ -322,7 +392,7 @@ impl State {
             security_epoch: if active_state == SlotState::Healthy {
                 self.effective_epoch()
             } else {
-                self.candidate
+                self.candidate_epoch.max(self.candidate)
             },
             image_sha256: active_image_sha256,
             boot_attempts: attempts_used,
@@ -331,7 +401,7 @@ impl State {
         let other_meta = SlotMetadata {
             slot: other,
             state: other_state,
-            security_epoch: self.effective_epoch(),
+            security_epoch: if self.prev != 0 { self.prev_epoch } else { 0 },
             image_sha256: [0u8; 32],
             boot_attempts: 0,
         };
@@ -1161,6 +1231,8 @@ pub fn update_menu(old: &[u8], image_cfg: &str, target: (Slot, Guid), booted: Gu
         once: 0,
         attempts: DEFAULT_EARLY_ATTEMPTS,
         epoch: st.effective_epoch(),
+        prev_epoch: st.effective_epoch(),
+        candidate_epoch: version,
     };
     compose(image_cfg, target.1, &extra, &state)
 }
@@ -1381,9 +1453,11 @@ pub fn apply_with_hooks<D: BlockDev + ?Sized, I: BlockDev + ?Sized>(
     verify_slot_fat_modules(image, &cfg)?;
     verify_esp_firmware_inner(dev, sys, &cfg, index, staged_nvgsp_deferred)?;
     let mut menu = update_menu(&old, &cfg, (target, guid), booted, index.version)?;
-    if index.effective_epoch() > st.effective_epoch() {
+    {
         let mut new_st = State::parse(&menu)?;
         new_st.epoch = st.effective_epoch();
+        new_st.prev_epoch = st.effective_epoch();
+        new_st.candidate_epoch = index.effective_epoch();
         menu = restate(&menu, &new_st)?;
     }
     progress("writing the other system slot");
@@ -1605,9 +1679,180 @@ pub fn apply_delta_plan_with_hooks<D: BlockDev + ?Sized>(
     verify_esp_firmware_inner(dev, sys, &cfg, index, staged_nvgsp_deferred)?;
     before_menu(dev, sys)?;
 
-    let menu = update_menu(&old, &cfg, (target, dst_guid), booted, index.version)?;
+    let mut menu = update_menu(&old, &cfg, (target, dst_guid), booted, index.version)?;
+    {
+        let mut new_st = State::parse(&menu)?;
+        new_st.epoch = st.effective_epoch();
+        new_st.prev_epoch = st.effective_epoch();
+        new_st.candidate_epoch = index.effective_epoch();
+        menu = restate(&menu, &new_st)?;
+    }
     progress("pointing the boot menu at it");
     sys.write_menu(dev, &menu)?;
+    Ok(target)
+}
+
+pub const READS_NEEDLE: &[u8] = b"sexos.sexfs.reads=";
+
+fn entry_block(menu: &[u8], entry: u32) -> Option<String> {
+    if entry == 0 { return None; }
+    let text = core::str::from_utf8(menu).ok()?;
+    let mut n = 0u32;
+    let mut out = String::new();
+    for line in text.lines() {
+        let t = line.trim_start();
+        if t.starts_with(':') && !t.starts_with("::") {
+            n += 1;
+            if n > entry { break; }
+        }
+        if n == entry {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    if out.is_empty() { None } else { Some(out) }
+}
+
+fn scan_file_reads<D: BlockDev + ?Sized>(f: &Fat, dev: &mut D, path: &str, best: &mut u32) -> Result<(), Error> {
+    let of = match f.open_file(dev, path) {
+        Ok(o) => o,
+        Err(Error::Io) => return Err(Error::Io),
+        Err(_) => return Ok(()),
+    };
+    const SCAN_CHUNK: usize = 64 * 1024;
+    let keep = READS_NEEDLE.len();
+    let mut buf = vec![0u8; SCAN_CHUNK + keep + 16];
+    let (mut off, mut carry) = (0u64, 0usize);
+    while off < of.size {
+        let n = f.read_at(dev, &of, off, &mut buf[carry..carry + SCAN_CHUNK])?;
+        if n == 0 { break; }
+        let end = carry + n;
+        let mut i = 0usize;
+        while i + keep < end {
+            if &buf[i..i + keep] == READS_NEEDLE && buf[i + keep].is_ascii_digit() {
+                let mut val = 0u32;
+                let mut j = i + keep;
+                while j < end && buf[j].is_ascii_digit() {
+                    val = val.saturating_mul(10).saturating_add((buf[j] - b'0') as u32);
+                    j += 1;
+                }
+                if val > 0 { *best = (*best).max(val); }
+            }
+            i += 1;
+        }
+        let tail = end.min(keep + 15);
+        buf.copy_within(end - tail..end, 0);
+        carry = tail;
+        off += n as u64;
+    }
+    Ok(())
+}
+
+/// Scans the boot slot's kernel and service modules for `sexos.sexfs.reads=N`.
+/// Returns `1` when no mark is present (matching `sexfiles::updater`).
+pub fn slot_sexfs_reads<D: BlockDev + ?Sized>(dev: &mut D, slot: Extent) -> Result<u32, Error> {
+    let mut win = Window::new(dev, slot.first, slot.sectors)?;
+    let f = Fat::open(&mut win)?;
+    let cfg_bytes = f.read_file(&mut win, "/limine.cfg")?;
+    let cfg = core::str::from_utf8(&cfg_bytes).map_err(|_| Error::Corrupt)?;
+    let mut paths: Vec<String> = Vec::new();
+    for line in cfg.lines() {
+        let t = line.trim();
+        for prefix in ["KERNEL_PATH=", "MODULE_PATH="] {
+            if let Some(rest) = t.strip_prefix(prefix) {
+                let val = rest.split('#').next().unwrap_or(rest).trim();
+                if val.contains("boot.img") || val.starts_with(crate::install::ESP_PATH_PREFIX) {
+                    continue;
+                }
+                if let Some(rel) = val.strip_prefix("boot:///") {
+                    let p = format!("/{rel}");
+                    if !paths.contains(&p) { paths.push(p); }
+                }
+            }
+        }
+    }
+    let default_files = String::from("/servers/sexfiles");
+    if !paths.contains(&default_files) {
+        paths.push(default_files);
+    }
+    let mut best = 1u32;
+    for p in &paths {
+        scan_file_reads(&f, &mut win, p, &mut best)?;
+    }
+    Ok(best)
+}
+
+/// Safely rolls back to the previous system slot (`st.prev` / `st.current.other()`),
+/// even when the running update was already confirmed (`Trial::None`) at the same security epoch.
+///
+/// Verifies:
+/// 1. `LIMINE.CFG` has a valid `prev` entry pointing to the sibling slot's GUID,
+/// 2. the rollback epoch rule (`st.rollback_epoch_allows()`): a version-tracked
+///    epoch rise allows the one-slot rollback, an explicit security-epoch bump does not,
+/// 3. any ESP files required by that entry exist on the ESP,
+/// 4. the sibling slot holds a readable, valid SexOS boot image, and
+/// 5. the sibling slot's `sexos.sexfs.reads=N` mark supports `/store`'s `sexfs` version,
+/// before rewriting `LIMINE.CFG` (`DEFAULT_ENTRY = prev`, `trial = failed`).
+pub fn rollback<D: BlockDev + ?Sized>(dev: &mut D, sys: &System, disk_sexfs_version: Option<u32>) -> Result<Slot, Error> {
+    let menu = sys.read_menu(dev)?;
+    let st = State::parse(&menu)?;
+    if st.prev == 0 {
+        return Err(Error::NotFound);
+    }
+    if !st.rollback_epoch_allows() {
+        return Err(Error::Older);
+    }
+    let target = st.current.other();
+    let (target_ext, target_guid) = sys.slot(target);
+    let mark = format!("guid://{}/", core::str::from_utf8(&target_guid.text()).unwrap());
+    let Some(block) = entry_block(&menu, st.prev) else {
+        return Err(Error::NotFound);
+    };
+    if !block.contains(&mark) {
+        return Err(Error::NotFound);
+    }
+    {
+        let mut esp = Window::new(dev, sys.esp.first, sys.esp.sectors)?;
+        let f = Fat::open(&mut esp)?;
+        for path in esp_files(&menu, st.prev) {
+            match f.find(&mut esp, &path) {
+                Ok(e) if !e.is_dir => {}
+                Err(Error::Io) => return Err(Error::Io),
+                _ => return Err(Error::NotFound),
+            }
+        }
+    }
+    match crate::install::probe_slot(dev, target_ext)? {
+        crate::install::SlotHealth::Healthy => {}
+        crate::install::SlotHealth::Empty => return Err(Error::NotFound),
+        crate::install::SlotHealth::Corrupt(_) => return Err(Error::Corrupt),
+    }
+    let required_format = match disk_sexfs_version {
+        Some(v) => v,
+        None => {
+            let store = Gpt::read(dev)?
+                .find_type(crate::gpt::TYPE_SEXOS_DATA)
+                .next()
+                .map(|e| Extent { first: e.first(), sectors: e.sectors() });
+            if let Some(store) = store {
+                match crate::install::probe_store_sexfs(dev, store)? {
+                    crate::install::StoreHealth::Healthy { version, .. } => version,
+                    crate::install::StoreHealth::TooNew { version } => version,
+                    crate::install::StoreHealth::Corrupt => return Err(Error::Corrupt),
+                    crate::install::StoreHealth::Unformatted => 1,
+                }
+            } else {
+                1
+            }
+        }
+    };
+    let reads = slot_sexfs_reads(dev, target_ext)?;
+    if reads < required_format {
+        return Err(Error::Unsupported);
+    }
+    let next = st.rollback()?;
+    let new_menu = restate(&menu, &next)?;
+    sys.write_menu(dev, &new_menu)?;
     Ok(target)
 }
 
